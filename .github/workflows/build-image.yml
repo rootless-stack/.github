@@ -1,5 +1,5 @@
-# Reusable: build one image per architecture on native runners and publish
-# an unsigned CANDIDATE manifest list:
+# Reusable: build one image per architecture on native (or emulated) runners
+# and publish an unsigned CANDIDATE manifest list:
 #
 #   ghcr.io/<owner>/<repo>/<image>:sha-<commit>-p<run>-<arch>   per arch
 #   ghcr.io/<owner>/<repo>/<image>:sha-<commit>-p<run>          the list
@@ -29,7 +29,7 @@
 #     build:
 #       uses: rootless-stack/.github/.github/workflows/build-image.yml@main
 #       with: {image: postfix, context: dockerfiles, file: dockerfiles/postfix/Dockerfile,
-#              validate: tests/validate.sh}
+#              arches: "amd64 arm64", validate: tests/validate.sh}
 #       secrets:
 #         DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
 #         DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -50,6 +50,10 @@ on:
         description: Dockerfile path; default <context>/Dockerfile
         type: string
         default: ""
+      arches:
+        description: "Space-separated target architectures (supported: amd64, arm64, armv7)"
+        type: string
+        default: "amd64 arm64"
       no-cache:
         description: Build every layer fresh (nightly, so package updates land)
         type: boolean
@@ -81,30 +85,57 @@ env:
   CANDIDATE: ghcr.io/${{ github.repository }}/${{ inputs.image }}
   CACHE: ghcr.io/${{ github.repository }}/${{ inputs.image }}-cache
   SHA_TAG: sha-${{ github.sha }}-p${{ github.run_id }}
-  ARCHES: amd64 arm64
+  ARCHES: ${{ inputs.arches }}
   # Trusted: the default branch.  Only trusted runs write the layer cache.
   TRUSTED: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
   # A fork's pull request has a read-only token: build, don't push.
   PUSH: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        name: Resolve architecture matrix
+        run: |
+          set -euo pipefail
+          items=()
+          for arch in $ARCHES; do
+            case "$arch" in
+              amd64) items+=('{"arch":"amd64","platform":"linux/amd64","runner":"ubuntu-26.04","emulate":false}') ;;
+              arm64) items+=('{"arch":"arm64","platform":"linux/arm64","runner":"ubuntu-26.04-arm","emulate":false}') ;;
+              armv7) items+=('{"arch":"armv7","platform":"linux/arm/v7","runner":"ubuntu-26.04","emulate":true}') ;;
+              *) echo "::error::unsupported arch '$arch' (supported: amd64, arm64, armv7)"; exit 1 ;;
+            esac
+          done
+          [ "${#items[@]}" -gt 0 ] || { echo "::error::arches input must not be empty"; exit 1; }
+          printf 'matrix=[%s]\n' "$(IFS=,; printf '%s' "${items[*]}")" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: plan
     strategy:
       matrix:
-        include:
-          - {arch: amd64, runner: ubuntu-26.04}
-          - {arch: arm64, runner: ubuntu-26.04-arm}
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
     env:
       ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
       BUILDAH_FORMAT: docker
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Enable QEMU user-mode emulation
+        if: matrix.emulate == true
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user-static
       - name: Log in to ghcr.io
         if: env.PUSH == 'true'
         env:
@@ -124,7 +155,7 @@ jobs:
           cache=()
           if [ "$NO_CACHE" = true ]; then cache+=(--no-cache); else cache+=(--cache-from "$CACHE"); fi
           if [ "$TRUSTED" = true ]; then cache+=(--cache-to "$CACHE"); fi
-          buildah build --layers "${cache[@]}" -f "$FILE" -t "local/$IMAGE:$ARCH" "$CONTEXT"
+          buildah build --platform "$PLATFORM" --layers "${cache[@]}" -f "$FILE" -t "local/$IMAGE:$ARCH" "$CONTEXT"
       - name: Stamp the content hash
         # sha256 over what the image runs: its config and its file tree
         # (paths, modes, owners, link targets, file capabilities, contents),
@@ -155,7 +186,7 @@ jobs:
           ctx=$(mktemp -d)
           printf 'FROM %s\nLABEL rootless-stack.content=%s\nLABEL org.opencontainers.image.source=%s\nLABEL org.opencontainers.image.revision=%s\n' \
             "$img" "$content" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$ctx/Containerfile"
-          buildah build --pull=never --quiet -t "$img" "$ctx" >/dev/null
+          buildah build --platform "$PLATFORM" --pull=never --quiet -t "$img" "$ctx" >/dev/null
           rm -rf "$ctx"
       - name: Validate
         if: inputs.validate != ''

@@ -58,6 +58,10 @@ on:
         description: Build every layer fresh (nightly, so package updates land)
         type: boolean
         default: false
+      submodules:
+        description: Check out git submodules (shallow) for builds that copy from vendor/
+        type: boolean
+        default: false
       validate:
         description: >-
           Script in the calling repository, run as `<script> <image> <local ref>`
@@ -130,6 +134,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: ${{ inputs.submodules }}
       - name: Enable QEMU user-mode emulation
         if: matrix.emulate == true
         # Registers the arm handler with the F flag (the interpreter is held

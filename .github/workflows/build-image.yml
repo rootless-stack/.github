@@ -135,7 +135,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user-static
+          sudo apt-get install -y --no-install-recommends qemu-user-binfmt
       - name: Log in to ghcr.io
         if: env.PUSH == 'true'
         env:

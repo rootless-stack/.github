@@ -106,7 +106,7 @@ jobs:
             case "$arch" in
               amd64) items+=('{"arch":"amd64","platform":"linux/amd64","runner":"ubuntu-26.04","emulate":false}') ;;
               arm64) items+=('{"arch":"arm64","platform":"linux/arm64","runner":"ubuntu-26.04-arm","emulate":false}') ;;
-              armv7) items+=('{"arch":"armv7","platform":"linux/arm/v7","runner":"ubuntu-26.04","emulate":true}') ;;
+              armv7) items+=('{"arch":"armv7","platform":"linux/arm/v7","runner":"ubuntu-26.04-arm","emulate":true}') ;;
               *) echo "::error::unsupported arch '$arch' (supported: amd64, arm64, armv7)"; exit 1 ;;
             esac
           done

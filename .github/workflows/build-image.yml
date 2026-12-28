@@ -132,10 +132,13 @@ jobs:
           persist-credentials: false
       - name: Enable QEMU user-mode emulation
         if: matrix.emulate == true
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user-binfmt
+        # Registers the arm handler with the F flag (the interpreter is held
+        # open by the kernel, so it works inside build containers), also on
+        # arm64 hosts where the distro package skips 32-bit ARM, and
+        # AArch32 is not executed natively on most cloud CPUs.
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm
       - name: Log in to ghcr.io
         if: env.PUSH == 'true'
         env:

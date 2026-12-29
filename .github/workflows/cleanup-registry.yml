@@ -189,13 +189,64 @@ jobs:
               except urllib.error.HTTPError:
                   return set()
 
-          def prune_simple(pkg: str, keep_days: int, keep_min: int) -> tuple[int, int]:
+          def fetch_manifest_blobs(repo_path: str, digest: str, bearer: str) -> dict[str, int]:
+              """Return {blob_digest: size_bytes} for a single image manifest or index."""
+              url = f"https://ghcr.io/v2/{repo_path}/manifests/{digest}"
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {bearer}",
+                      "Accept": ", ".join([
+                          "application/vnd.oci.image.index.v1+json",
+                          "application/vnd.docker.distribution.manifest.list.v2+json",
+                          "application/vnd.oci.image.manifest.v1+json",
+                          "application/vnd.docker.distribution.manifest.v2+json",
+                      ]),
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      m = json.loads(resp.read().decode())
+              except (urllib.error.HTTPError, json.JSONDecodeError):
+                  return {}
+              blobs: dict[str, int] = {}
+              if cfg := m.get("config"):
+                  if cfg.get("digest") and isinstance(cfg.get("size"), int):
+                      blobs[cfg["digest"]] = cfg["size"]
+              for layer in m.get("layers", []):
+                  if layer.get("digest") and isinstance(layer.get("size"), int):
+                      blobs[layer["digest"]] = layer["size"]
+              return blobs
+
+          def fmt_bytes(n: int) -> str:
+              if n >= 1024**3:
+                  return f"{n / 1024**3:.2f} GiB"
+              return f"{n / 1024**2:.1f} MiB"
+
+          def measure_sizes(pkg: str, versions: list[dict], pruned_ids: set[int]) -> tuple[int, int]:
+              """Return (total_unique_bytes, reclaimed_unique_bytes) for a package."""
+              repo_path = f"{owner.lower()}/{pkg.lower()}"
+              try:
+                  bearer = get_ghcr_bearer(repo_path)
+              except urllib.error.HTTPError:
+                  return 0, 0
+              kept_blobs: dict[str, int] = {}
+              all_blobs: dict[str, int] = {}
+              for v in versions:
+                  blobs = fetch_manifest_blobs(repo_path, v["name"], bearer)
+                  all_blobs.update(blobs)
+                  if v["id"] not in pruned_ids:
+                      kept_blobs.update(blobs)
+              reclaimed = sum(sz for d, sz in all_blobs.items() if d not in kept_blobs)
+              return sum(all_blobs.values()), reclaimed
+
+          def prune_simple(pkg: str, keep_days: int, keep_min: int) -> tuple[int, int, int, int]:
               versions = list_versions(pkg)
               if not versions:
                   print(f"{pkg}: not found or empty")
-                  return 0, 0
+                  return 0, 0, 0, 0
               cutoff = now - timedelta(days=keep_days)
-              deleted = 0
+              pruned_ids: set[int] = set()
               for idx, v in enumerate(versions):
                   if idx < keep_min:
                       continue
@@ -203,15 +254,16 @@ jobs:
                   if ts < cutoff:
                       tags = v.get("metadata", {}).get("container", {}).get("tags", [])
                       if delete_version(pkg, v["id"], f"age={(now - ts).days}d tags={tags}"):
-                          deleted += 1
-              print(f"{pkg}: total={len(versions)} pruned={deleted}")
-              return len(versions), deleted
+                          pruned_ids.add(v["id"])
+              total_b, reclaimed_b = measure_sizes(pkg, versions, pruned_ids)
+              print(f"{pkg}: total={len(versions)} ({fmt_bytes(total_b)}) pruned={len(pruned_ids)} ({fmt_bytes(reclaimed_b)})")
+              return len(versions), len(pruned_ids), total_b, reclaimed_b
 
-          def prune_published(pkg: str, keep_days: int) -> tuple[int, int]:
+          def prune_published(pkg: str, keep_days: int) -> tuple[int, int, int, int]:
               versions = list_versions(pkg)
               if not versions:
                   print(f"{pkg}: not found or empty")
-                  return 0, 0
+                  return 0, 0, 0, 0
 
               # 1. Identify live tags (anything not a staging sha-* tag or classic cosign tag)
               live_tags: list[tuple[str, str]] = []
@@ -234,12 +286,12 @@ jobs:
                   )
                   if proc.returncode != 0:
                       print(f"  WARNING: skopeo inspect failed for {pkg}:{tag}; aborting prune of {pkg}", file=sys.stderr)
-                      return len(versions), 0
+                      return len(versions), 0, 0, 0
                   try:
                       manifest = json.loads(proc.stdout)
                   except json.JSONDecodeError:
                       print(f"  WARNING: invalid manifest JSON for {pkg}:{tag}; aborting prune of {pkg}", file=sys.stderr)
-                      return len(versions), 0
+                      return len(versions), 0, 0, 0
                   for m in manifest.get("manifests", []):
                       if d := m.get("digest"):
                           protected_digests.add(d)
@@ -251,7 +303,7 @@ jobs:
                       protected_digests.update(fetch_referrers(repo_path, d, bearer))
 
               cutoff = now - timedelta(days=keep_days)
-              deleted = 0
+              pruned_ids: set[int] = set()
               for v in versions:
                   digest = v["name"]
                   if digest in protected_digests:
@@ -273,25 +325,37 @@ jobs:
                   ts = parse_ts(v.get("updated_at") or v["created_at"])
                   if ts < cutoff:
                       if delete_version(pkg, v["id"], f"age={(now - ts).days}d tags={tags}"):
-                          deleted += 1
+                          pruned_ids.add(v["id"])
 
-              print(f"{pkg}: total={len(versions)} protected={len(protected_digests)} pruned={deleted}")
-              return len(versions), deleted
+              total_b, reclaimed_b = measure_sizes(pkg, versions, pruned_ids)
+              print(f"{pkg}: total={len(versions)} ({fmt_bytes(total_b)}) protected={len(protected_digests)} pruned={len(pruned_ids)} ({fmt_bytes(reclaimed_b)})")
+              return len(versions), len(pruned_ids), total_b, reclaimed_b
 
+          prune_col = "Would prune" if dry_run else "Pruned"
+          reclaim_col = "Would reclaim" if dry_run else "Reclaimed"
           summary_lines = [
               f"### GHCR cleanup ({'dry-run' if dry_run else 'live'})",
               "",
-              "| Package | Total | Pruned |",
-              "| --- | ---: | ---: |",
+              f"| Package | Versions | {prune_col} | Total size | {reclaim_col} |",
+              "| --- | ---: | ---: | ---: | ---: |",
           ]
+          grand_total_b = 0
+          grand_reclaimed_b = 0
           for img in images:
               for pkg, fn in (
                   (f"{repo_name}/{img}-cache", lambda p: prune_simple(p, cache_keep_days, cache_keep_min)),
                   (f"{repo_name}/{img}", lambda p: prune_simple(p, cand_keep_days, cand_keep_min)),
                   (img, lambda p: prune_published(p, pub_keep_days)),
               ):
-                  total, pruned = fn(pkg)
-                  summary_lines.append(f"| `{pkg}` | {total} | {pruned} |")
+                  total, pruned, total_b, reclaimed_b = fn(pkg)
+                  grand_total_b += total_b
+                  grand_reclaimed_b += reclaimed_b
+                  summary_lines.append(
+                      f"| `{pkg}` | {total} | {pruned} | {fmt_bytes(total_b)} | {fmt_bytes(reclaimed_b)} |"
+                  )
+          summary_lines.append(
+              f"| **Total** | | | **{fmt_bytes(grand_total_b)}** | **{fmt_bytes(grand_reclaimed_b)}** |"
+          )
 
           if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
               with open(summary, "a", encoding="utf-8") as fh:

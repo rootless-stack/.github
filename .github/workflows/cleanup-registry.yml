@@ -83,6 +83,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import base64
+          from concurrent.futures import ThreadPoolExecutor
           import json
           import os
           import re
@@ -232,10 +233,11 @@ jobs:
                   return 0, 0
               kept_blobs: dict[str, int] = {}
               all_blobs: dict[str, int] = {}
-              for v in versions:
-                  blobs = fetch_manifest_blobs(repo_path, v["name"], bearer)
+              with ThreadPoolExecutor(max_workers=16) as pool:
+                  results = list(pool.map(lambda v: (v["id"], fetch_manifest_blobs(repo_path, v["name"], bearer)), versions))
+              for ver_id, blobs in results:
                   all_blobs.update(blobs)
-                  if v["id"] not in pruned_ids:
+                  if ver_id not in pruned_ids:
                       kept_blobs.update(blobs)
               reclaimed = sum(sz for d, sz in all_blobs.items() if d not in kept_blobs)
               return sum(all_blobs.values()), reclaimed
@@ -299,8 +301,9 @@ jobs:
               # 3. Protect all OCI referrers (Cosign v3 keyless bundles / attestations) of protected digests
               if protected_digests:
                   bearer = get_ghcr_bearer(repo_path)
-                  for d in list(protected_digests):
-                      protected_digests.update(fetch_referrers(repo_path, d, bearer))
+                  with ThreadPoolExecutor(max_workers=16) as pool:
+                      for refs in pool.map(lambda d: fetch_referrers(repo_path, d, bearer), list(protected_digests)):
+                          protected_digests.update(refs)
 
               cutoff = now - timedelta(days=keep_days)
               pruned_ids: set[int] = set()

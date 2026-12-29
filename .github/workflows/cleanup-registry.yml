@@ -32,23 +32,23 @@ on:
       cache_keep_days:
         description: Delete cache versions older than this many days
         type: number
-        default: 14
+        default: 1
       cache_keep_min:
         description: Always keep at least this many newest cache versions
         type: number
-        default: 20
+        default: 0
       candidate_keep_days:
         description: Delete candidate versions older than this many days
         type: number
-        default: 7
+        default: 1
       candidate_keep_min:
         description: Always keep at least this many newest candidate versions
         type: number
-        default: 6
+        default: 0
       published_keep_days:
         description: Delete unreferenced published versions older than this many days
         type: number
-        default: 30
+        default: 1
       dry_run:
         description: Log what would be deleted without deleting anything
         type: boolean
@@ -242,21 +242,35 @@ jobs:
               reclaimed = sum(sz for d, sz in all_blobs.items() if d not in kept_blobs)
               return sum(all_blobs.values()), reclaimed
 
+          def delete_versions_batch(pkg: str, to_delete: list[tuple[int, str]]) -> set[int]:
+              if not to_delete:
+                  return set()
+              if dry_run:
+                  for ver_id, label in to_delete:
+                      print(f"  [dry-run] would delete {pkg} version {ver_id} ({label})")
+                  return {ver_id for ver_id, _ in to_delete}
+              pruned: set[int] = set()
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  for ver_id, ok in pool.map(lambda item: (item[0], delete_version(pkg, item[0], item[1])), to_delete):
+                      if ok:
+                          pruned.add(ver_id)
+              return pruned
+
           def prune_simple(pkg: str, keep_days: int, keep_min: int) -> tuple[int, int, int, int]:
               versions = list_versions(pkg)
               if not versions:
                   print(f"{pkg}: not found or empty")
                   return 0, 0, 0, 0
               cutoff = now - timedelta(days=keep_days)
-              pruned_ids: set[int] = set()
+              to_delete: list[tuple[int, str]] = []
               for idx, v in enumerate(versions):
                   if idx < keep_min:
                       continue
                   ts = parse_ts(v.get("updated_at") or v["created_at"])
                   if ts < cutoff:
                       tags = v.get("metadata", {}).get("container", {}).get("tags", [])
-                      if delete_version(pkg, v["id"], f"age={(now - ts).days}d tags={tags}"):
-                          pruned_ids.add(v["id"])
+                      to_delete.append((v["id"], f"age={(now - ts).days}d tags={tags}"))
+              pruned_ids = delete_versions_batch(pkg, to_delete)
               total_b, reclaimed_b = measure_sizes(pkg, versions, pruned_ids)
               print(f"{pkg}: total={len(versions)} ({fmt_bytes(total_b)}) pruned={len(pruned_ids)} ({fmt_bytes(reclaimed_b)})")
               return len(versions), len(pruned_ids), total_b, reclaimed_b
@@ -306,7 +320,7 @@ jobs:
                           protected_digests.update(refs)
 
               cutoff = now - timedelta(days=keep_days)
-              pruned_ids: set[int] = set()
+              to_delete: list[tuple[int, str]] = []
               for v in versions:
                   digest = v["name"]
                   if digest in protected_digests:
@@ -327,9 +341,9 @@ jobs:
                       continue
                   ts = parse_ts(v.get("updated_at") or v["created_at"])
                   if ts < cutoff:
-                      if delete_version(pkg, v["id"], f"age={(now - ts).days}d tags={tags}"):
-                          pruned_ids.add(v["id"])
+                      to_delete.append((v["id"], f"age={(now - ts).days}d tags={tags}"))
 
+              pruned_ids = delete_versions_batch(pkg, to_delete)
               total_b, reclaimed_b = measure_sizes(pkg, versions, pruned_ids)
               print(f"{pkg}: total={len(versions)} ({fmt_bytes(total_b)}) protected={len(protected_digests)} pruned={len(pruned_ids)} ({fmt_bytes(reclaimed_b)})")
               return len(versions), len(pruned_ids), total_b, reclaimed_b
